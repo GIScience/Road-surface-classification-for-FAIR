@@ -17,7 +17,7 @@ patches:
   # Ground extent of one (square) patch, in metres.
   patch_size_m: 15.0
   # Output raster size of one patch, in pixels.
-  patch_size_px: 512
+  patch_size_px: 256
   # Bag size follows road length: one patch per this many metres, clamped to [min, max].
   meters_per_patch: 20.0
   min_patches_per_road: 2

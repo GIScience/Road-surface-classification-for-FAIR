@@ -3,7 +3,9 @@ import logging
 import math
 import shutil
 import zlib
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field
+from itertools import repeat
 from pathlib import Path
 
 import geopandas as gpd
@@ -159,36 +161,46 @@ def cut_bag(raster, crs, line, junctions, n_patches: int, offset: float, config:
     return bag
 
 
-def materialize_scene(scene_id: str, raster_path, vector_path, scene_dir, label_column, config: PatchConfig, seed=0) -> None:
-    rng = np.random.default_rng([seed, zlib.crc32(scene_id.encode())])
+def materialize_road(raster_path, crs, road_id: int, line, junctions, n_patches: int, scene_dir, config: PatchConfig, seed) -> list:
+    # Each road draws from its own rng, so roads can be cut in parallel and still give the same patches.
+    rng = np.random.default_rng([*seed, road_id])
+    patches = []
+    with rasterio.open(raster_path) as raster:
+        for bag in range(config.n_bags):
+            # Each bag's comb sits at its own offset in the cells, so the bags spread evenly along the road.
+            offset = (bag + 0.5) / config.n_bags
+            for slot, distance, image, footprint in cut_bag(raster, crs, line, junctions, n_patches, offset, config, rng):
+                path = f"{road_id:04d}/bag{bag:02d}/slot{slot}.png"
+                (scene_dir / path).parent.mkdir(parents=True, exist_ok=True)
+                image.save(scene_dir / path, compress_level=1)
+                patches.append((road_id, bag, slot, path, distance, footprint))
+    return patches
+
+
+def materialize_scene(scene_id: str, raster_path, vector_path, scene_dir, label_column, config: PatchConfig, seed=0, workers=None) -> None:
     shutil.rmtree(scene_dir, ignore_errors=True)
     scene_dir.mkdir(parents=True)
 
     with rasterio.open(raster_path) as raster:
         crs = scene_utm_crs(raster)
-        lines = load_lines(vector_path, crs)
-        roads = roads_to_cut(lines, label_column)
-        roads["n_patches"] = [patches_for_road(line.length, config) for line in roads.geometry]
-        network = junction_network(lines, config.junction_exclude_highway_values)
-        junctions = junction_distances(roads.geometry, network, config.patch_size_m / 2)
+    lines = load_lines(vector_path, crs)
+    roads = roads_to_cut(lines, label_column)
+    roads["n_patches"] = [patches_for_road(line.length, config) for line in roads.geometry]
+    network = junction_network(lines, config.junction_exclude_highway_values)
+    junctions = junction_distances(roads.geometry, network, config.patch_size_m / 2)
 
-        patches = []
-        for road_id, (line, road_junctions, n_patches) in enumerate(zip(roads.geometry, junctions, roads["n_patches"])):
-            for bag in range(config.n_bags):
-                # Each bag's comb sits at its own offset in the cells, so the bags spread evenly along the road.
-                offset = (bag + 0.5) / config.n_bags
-                for slot, distance, image, footprint in cut_bag(raster, crs, line, road_junctions, n_patches, offset, config, rng):
-                    path = f"{road_id:04d}/bag{bag:02d}/slot{slot}.png"
-                    (scene_dir / path).parent.mkdir(parents=True, exist_ok=True)
-                    image.save(scene_dir / path)
-                    patches.append((road_id, bag, slot, path, distance, footprint))
+    # workers=None uses one process per CPU core.
+    with ProcessPoolExecutor(workers) as pool:
+        per_road = pool.map(materialize_road, repeat(raster_path), repeat(crs), range(len(roads)), roads.geometry, junctions,
+                            roads["n_patches"], repeat(scene_dir), repeat(config), repeat([seed, zlib.crc32(scene_id.encode())]))
+        patches = [patch for road in per_road for patch in road]
 
     roads.rename_axis("road_id").reset_index().to_parquet(scene_dir / ROADS_FILENAME)
     columns = ["road_id", "bag", "slot", "path", "distance_m", "geometry"]
     gpd.GeoDataFrame(pd.DataFrame(patches, columns=columns), crs=crs).to_parquet(scene_dir / PATCHES_FILENAME)
 
 
-def materialize_dataset(scenes: list[tuple], dataset_dir, label_column, config: PatchConfig, seed=0) -> None:
+def materialize_dataset(scenes: list[tuple], dataset_dir, label_column, config: PatchConfig, seed=0, workers=None) -> None:
     dataset_dir = Path(dataset_dir)
     settings = dict(asdict(config), label_column=label_column, seed=seed)
     config_path = dataset_dir / DATASET_CONFIG_FILENAME
@@ -204,4 +216,4 @@ def materialize_dataset(scenes: list[tuple], dataset_dir, label_column, config: 
             logger.info("%s: already materialized, skipping", scene_id)
             continue
         logger.info("%s: materializing ...", scene_id)
-        materialize_scene(scene_id, raster_path, vector_path, dataset_dir / scene_id, label_column, config, seed)
+        materialize_scene(scene_id, raster_path, vector_path, dataset_dir / scene_id, label_column, config, seed, workers)
